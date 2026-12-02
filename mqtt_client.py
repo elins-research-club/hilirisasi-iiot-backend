@@ -1,5 +1,6 @@
 import paho.mqtt.client as mqtt
 import json
+import re
 import datetime as dt
 from database import SessionLocal
 import crud
@@ -16,6 +17,26 @@ MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", "backend-client-mqtt")
 MQTT_TOPIC_PATTERN = "/iiot/+"
 HARDWARE_GATEWAY_ID = os.getenv("HARDWARE_GATEWAY_ID", "IIOT-GATEWAY")
 HARDWARE_NODE_ID = os.getenv("HARDWARE_NODE_ID", "e02d6ee6c5f39cfd")
+
+
+_NODE_NAME = re.compile(r"node[\s_-]*(\d+)")
+
+
+def canonical_node_id(raw) -> str:
+    """One ID per device, whatever spelling the firmware uses in the topic or payload.
+
+    node1 / node-1 / node_1 / "NODE 1" -> "node-1" (the format already stored in the database).
+    Node 2 keeps its historical device ID (HARDWARE_NODE_ID) so its history is not split.
+    Anything else (e.g. a real dev_eui) is returned unchanged.
+    """
+    text = str(raw).strip()
+    if text.lower() == HARDWARE_NODE_ID.lower():
+        return HARDWARE_NODE_ID
+    match = _NODE_NAME.fullmatch(text.lower())
+    if match:
+        number = int(match.group(1))
+        return HARDWARE_NODE_ID if number == 2 else f"node-{number}"
+    return text
 
 
 def _flatten(sensor: dict) -> dict:
@@ -43,11 +64,7 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     sensor = _flatten(sensor)
     raw_dev_eui = data.get("dev_eui") or data.get("node_id") or data.get("device_name") or topic_dev_eui or HARDWARE_NODE_ID
     
-    # Normalize node_id aliases (node2, node-2, node_2 -> e02d6ee6c5f39cfd)
-    if str(raw_dev_eui).lower() in ("node2", "node-2", "node_2", HARDWARE_NODE_ID.lower()):
-        node_id = HARDWARE_NODE_ID
-    else:
-        node_id = str(raw_dev_eui)
+    node_id = canonical_node_id(raw_dev_eui)
 
     # Helper function for safe float parsing
     def get_num(*keys):
