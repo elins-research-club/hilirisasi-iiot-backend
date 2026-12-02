@@ -18,6 +18,20 @@ HARDWARE_GATEWAY_ID = os.getenv("HARDWARE_GATEWAY_ID", "IIOT-GATEWAY")
 HARDWARE_NODE_ID = os.getenv("HARDWARE_NODE_ID", "e02d6ee6c5f39cfd")
 
 
+def _flatten(sensor: dict) -> dict:
+    """Flatten one level of nesting so {"ina226": {"current": 1}} also reads as "ina226_current".
+
+    The original keys are kept, so flat payloads behave exactly as before.
+    """
+    flat = dict(sensor)
+    for group, inner in sensor.items():
+        if isinstance(inner, dict):
+            for key, value in inner.items():
+                flat.setdefault(f"{group}_{key}", value)
+                flat.setdefault(key, value)
+    return flat
+
+
 def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     """Map any ChirpStack or raw hardware MQTT envelope to the dashboard shape."""
     if isinstance(data.get("data"), dict):
@@ -26,6 +40,7 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
         sensor = data.get("val")
     else:
         sensor = data
+    sensor = _flatten(sensor)
     raw_dev_eui = data.get("dev_eui") or data.get("node_id") or data.get("device_name") or topic_dev_eui or HARDWARE_NODE_ID
     
     # Normalize node_id aliases (node2, node-2, node_2 -> e02d6ee6c5f39cfd)
@@ -55,7 +70,26 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     h2s = get_num("h2s", "h2s_ppm", "hydrogen_sulfide")
     ch4 = get_num("ch4", "metana", "gas_metana", "methane", "ch4_ppm", "methane_ppm")
     lpg = get_num("lpg", "gas_lpg", "lpg_ppm")
-    current = get_num("current_ma", "current", "arus", "current_mA", "ina226_current")
+    # INA226 battery current (mA). Values sent in amperes are converted to mA.
+    current = get_num(
+        "current_ma", "current_mA", "current", "arus", "arus_ma", "arus_baterai",
+        "battery_current", "battery_current_ma", "bat_current", "bus_current",
+        "ina226_current", "ina226_current_ma", "i_ma", "ima",
+    )
+    if current is None:
+        current_a = get_num("current_a", "current_A", "battery_current_a", "ina226_current_a", "arus_a")
+        if current_a is not None:
+            current = round(current_a * 1000, 3)
+    # INA226 battery / bus voltage (V). Values sent in millivolts are converted to V.
+    voltage = get_num(
+        "battery_voltage", "voltage", "tegangan", "tegangan_baterai", "bus_voltage",
+        "battery_v", "bat_voltage", "vbat", "v_bat", "vbus", "bus_v", "load_voltage",
+        "ina226_voltage", "ina226_bus_voltage", "voltage_v",
+    )
+    if voltage is None:
+        voltage_mv = get_num("voltage_mv", "voltage_mV", "battery_voltage_mv", "bus_voltage_mv", "vbat_mv", "ina226_voltage_mv")
+        if voltage_mv is not None:
+            voltage = round(voltage_mv / 1000, 3)
 
     return {
         "type": "environmental",
@@ -76,6 +110,7 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
         "ch4": ch4,
         "lpg": lpg,
         "current_ma": current,
+        "battery_voltage": voltage,
         "source": data.get("source"),
     }
 
@@ -101,7 +136,7 @@ def on_message(client, userdata, msg):
         gateway_id = normalized_data["gateway_id"]
         node_id = normalized_data["node_id"]
 
-        print(f"[MQTT BROADCAST] gw={gateway_id} node={node_id} T={normalized_data['temperature']} H={normalized_data['humidity']} I={normalized_data['current_ma']} P={normalized_data['pressure']} PM25={normalized_data['pm25']}")
+        print(f"[MQTT BROADCAST] gw={gateway_id} node={node_id} T={normalized_data['temperature']} H={normalized_data['humidity']} I={normalized_data['current_ma']} V={normalized_data['battery_voltage']} P={normalized_data['pressure']} PM25={normalized_data['pm25']}")
 
         # Broadcast update to WebSocket clients
         if manager and loop:

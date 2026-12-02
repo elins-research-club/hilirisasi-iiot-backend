@@ -57,6 +57,7 @@ def make_payload(sequence: int) -> dict:
             "ch4": round(random.uniform(120.0, 450.0), 0),
             "lpg": round(random.uniform(100.0, 400.0), 0),
             "current_ma": round(random.uniform(65.0, 165.0), 2),
+            "battery_voltage": round(random.uniform(3.6, 4.15), 2),
         },
     }
 

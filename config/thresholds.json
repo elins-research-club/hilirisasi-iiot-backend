@@ -9,5 +9,6 @@
   "h2s": {"unit": "ppm", "threshold": 10, "min": 0, "max": 20, "zones": [[5, "good"], [10, "warning"], [20, "danger"]]},
   "ch4": {"unit": "ppm", "threshold": 1000, "min": 0, "max": 2000, "zones": [[500, "good"], [1000, "warning"], [2000, "danger"]]},
   "lpg": {"unit": "ppm", "threshold": 1000, "min": 0, "max": 2000, "zones": [[500, "good"], [1000, "warning"], [2000, "danger"]]},
-  "current_ma": {"unit": "mA", "threshold": 500, "min": 0, "max": 1000, "zones": [[300, "good"], [500, "warning"], [1000, "danger"]]}
+  "current_ma": {"unit": "mA", "threshold": 500, "min": 0, "max": 1000, "zones": [[300, "good"], [500, "warning"], [1000, "danger"]]},
+  "battery_voltage": {"unit": "V", "threshold": 3.3, "direction": "low", "min": 3.0, "max": 4.2, "zones": [[3.3, "danger"], [3.5, "warning"], [4.2, "good"]]}
 }

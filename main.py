@@ -109,6 +109,7 @@ def format_env_node(node, env_config, latest_data, hourly_data, online_override=
         ("ch4", "Gas Metana", "Metana"),
         ("lpg", "Gas LPG", "LPG"),
         ("current_ma", "Arus", "INA226"),
+        ("battery_voltage", "Tegangan Baterai", "INA226"),
     ]
 
     if latest_data and (online_override is not False):
@@ -172,6 +173,7 @@ def format_env_node(node, env_config, latest_data, hourly_data, online_override=
                 "ch4": getattr(h, "ch4", None),
                 "lpg": getattr(h, "lpg", None),
                 "current_ma": getattr(h, "current_ma", None),
+                "battery_voltage": getattr(h, "battery_voltage", None),
                 "ispu": h.ispu,
             })
         hourly_trend.reverse()
@@ -198,6 +200,7 @@ def format_env_node(node, env_config, latest_data, hourly_data, online_override=
             "ch4Threshold": threshold_config["ch4"]["threshold"],
             "lpgThreshold": threshold_config["lpg"]["threshold"],
             "currentThreshold": threshold_config["current_ma"]["threshold"],
+            "voltageThreshold": threshold_config.get("battery_voltage", {}).get("threshold"),
         },
         "telemetry": {
             "sequence": getattr(latest_data, "sequence", None) if latest_data else None,
@@ -315,6 +318,7 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
                     self.ch4 = data.get('ch4') if data.get('ch4') is not None else data.get('metana')
                     self.lpg = data.get('lpg')
                     self.current_ma = data.get('current_ma')
+                    self.battery_voltage = data.get('battery_voltage')
                     self.sequence = data.get('sequence')
                     self.source = data.get('source') or {}
                     self.ispu = data.get('ispu')
@@ -372,7 +376,7 @@ class ConnectionManager:
     def _realtime_state(data: dict) -> dict:
         state = {key: data[key] for key in (
             "temperature", "humidity", "pressure", "co2", "co", "pm25", "pm10", "h2s", "ch4", "lpg", "current_ma",
-            "person_count", "density", "ispu", "sequence", "source"
+            "battery_voltage", "person_count", "density", "ispu", "sequence", "source"
         ) if key in data and data[key] is not None}
         timestamp = data.get("timestamp")
         if timestamp:
