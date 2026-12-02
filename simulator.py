@@ -62,9 +62,18 @@ def make_payload(sequence: int) -> dict:
     }
 
 
-def publish_once(client: mqtt.Client | None, sequence: int, dry_run: bool) -> int:
+# "swap" scenario: reproduce a sensor being unplugged and another plugged in, the way the
+# hardware team tests it. First only CO2 is sent, then only temperature & humidity.
+# Expected on the dashboard: the CO2 card disappears within FIELD_TTL_SECONDS of the swap.
+SWAP_BEFORE = ("co2", "current_ma", "battery_voltage")
+SWAP_AFTER = ("temperature", "humidity", "current_ma", "battery_voltage")
+
+
+def publish_once(client: mqtt.Client | None, sequence: int, dry_run: bool, fields: tuple[str, ...] | None = None) -> int:
     sequence += 1
     payload = make_payload(sequence)
+    if fields is not None:
+        payload["data"] = {k: v for k, v in payload["data"].items() if k in fields or k == "packet_id"}
     save_sequence(sequence)
     if not dry_run and client is not None:
         result = client.publish(MQTT_TOPIC, json.dumps(payload), qos=1, retain=False)
@@ -77,6 +86,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="sensor_ai.v2 two-node simulator")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--scenario",
+        choices=["full", "swap"],
+        default="full",
+        help="full: every sensor in each message. swap: CO2 only, then temperature & humidity only.",
+    )
+    parser.add_argument("--swap-after", type=float, default=30.0, help="seconds before the swap (scenario swap)")
     args = parser.parse_args()
     sequence = load_sequence()
     client = None
@@ -86,10 +102,19 @@ def main() -> None:
         client.loop_start()
 
     print(f"[SIM] {TARGET_DEV_EUI} -> {MQTT_BROKER}:{MQTT_PORT}")
-    print(f"[SIM] Topic: {MQTT_TOPIC} | interval: {args.interval}s | dry-run: {args.dry_run}")
+    print(f"[SIM] Topic: {MQTT_TOPIC} | interval: {args.interval}s | dry-run: {args.dry_run} | scenario: {args.scenario}")
+    started = time.monotonic()
+    swapped = False
     try:
         while True:
-            sequence = publish_once(client, sequence, args.dry_run)
+            fields = None
+            if args.scenario == "swap":
+                after = time.monotonic() - started >= args.swap_after
+                if after and not swapped:
+                    print(f"[SIM] --- swap: CO2 unplugged, temperature & humidity plugged in ---")
+                    swapped = True
+                fields = SWAP_AFTER if after else SWAP_BEFORE
+            sequence = publish_once(client, sequence, args.dry_run, fields)
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\n[STOP] Simulator stopped.")

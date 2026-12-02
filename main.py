@@ -366,11 +366,65 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
 
 # ── WebSocket Manager ────────────────────────────────────────────
 
+# A parameter not received for this long is treated as "no data" (must be longer than the
+# hardware's send interval, otherwise cards flicker between a value and "Belum terbaca").
+FIELD_TTL_SECONDS = 15
+# The node itself counts as offline after this long without any message.
+NODE_TTL_SECONDS = 60
+
+
 class ConnectionManager:
     def __init__(self):
         self.active_connections: list[dict] = []
         self.latest_realtime_state: dict[str, dict] = {}
         self.node_last_seen: dict[str, float] = {}
+        # When each parameter of each node was last received, so a sensor that was
+        # unplugged (or left out of the payload) disappears instead of showing its old value.
+        self.field_last_seen: dict[str, dict[str, float]] = {}
+
+    def remember(self, node_id: str, data: dict, now: float) -> None:
+        """Store the fields of one MQTT message and stamp each with the arrival time."""
+        self.node_last_seen[node_id] = now
+        state = self.latest_realtime_state.setdefault(node_id, {})
+        seen = self.field_last_seen.setdefault(node_id, {})
+        for key, value in self._realtime_state(data).items():
+            if key == "timestamp":
+                continue
+            state[key] = value
+            seen[key] = now
+        state["timestamp"] = now
+
+    def fresh_state(self, node_id: str, now: float) -> dict:
+        """Live state of a node with only the fields received in the last FIELD_TTL_SECONDS.
+
+        Expired fields are dropped from memory too. Returns {} when the node is not live.
+        """
+        if now - self.node_last_seen.get(node_id, 0) > NODE_TTL_SECONDS:
+            return {}
+        state = self.latest_realtime_state.get(node_id, {})
+        seen = self.field_last_seen.get(node_id, {})
+        for key in [k for k in state if k != "timestamp" and now - seen.get(k, 0) > FIELD_TTL_SECONDS]:
+            state.pop(key, None)
+            seen.pop(key, None)
+        return dict(state)
+
+    def forget(self, node_id: str) -> None:
+        self.latest_realtime_state.pop(node_id, None)
+        self.field_last_seen.pop(node_id, None)
+
+    def apply_live_state(self, prom_state: dict, node_ids: list[str], now: float) -> None:
+        """For nodes that are live over MQTT, the fresh MQTT state replaces the Prometheus values.
+
+        Prometheus keeps returning a metric for a few minutes after it stops, which made unplugged
+        sensors look "stuck". Nodes that are not live keep their Prometheus values (e.g. right
+        after a backend restart).
+        """
+        for node_id in node_ids:
+            fresh = self.fresh_state(node_id, now)
+            if fresh:
+                prom_state[node_id] = fresh
+            else:
+                self.forget(node_id)
 
     @staticmethod
     def _realtime_state(data: dict) -> dict:
@@ -413,14 +467,9 @@ class ConnectionManager:
                 
                 prom_state = crud.get_prometheus_latest_state(authorized_node_ids)
                 now = time.time()
+                self.apply_live_state(prom_state, authorized_node_ids, now)
                 for node_id in authorized_node_ids:
-                    last_seen = self.node_last_seen.get(node_id, 0)
-                    if last_seen > 0 and (now - last_seen) <= 60:
-                        st = self.latest_realtime_state.get(node_id, {})
-                        prom_state.setdefault(node_id, {}).update(st)
-                    else:
-                        # Node is not active: clear stale realtime state
-                        self.latest_realtime_state.pop(node_id, None)
+                    if not self.fresh_state(node_id, now):
                         if node_id in prom_state:
                             prom_ts = prom_state[node_id].get("timestamp", 0)
                             if (now - prom_ts) > 60:
@@ -504,13 +553,8 @@ class ConnectionManager:
             # Use the MQTT payload immediately for the changed node.
             now = time.time()
             if realtime_node_id and realtime_data:
-                self.node_last_seen[realtime_node_id] = now
-                st = self._realtime_state(realtime_data)
-                st["timestamp"] = now
-                if realtime_node_id not in self.latest_realtime_state:
-                    self.latest_realtime_state[realtime_node_id] = {}
-                self.latest_realtime_state[realtime_node_id].update(st)
-                prom_state.setdefault(realtime_node_id, {}).update(self.latest_realtime_state[realtime_node_id])
+                self.remember(realtime_node_id, realtime_data, now)
+            self.apply_live_state(prom_state, node_ids, now)
 
             formatted = format_gateway_data_prometheus(db, gw, prom_state)
             if not formatted:
@@ -653,7 +697,7 @@ async def liveness_watchdog():
                     # Transition node to offline
                     print(f"[WATCHDOG] Node {node_id} offline (>60s without MQTT message). Updating clients...")
                     manager.node_last_seen[node_id] = 0
-                    manager.latest_realtime_state.pop(node_id, None)
+                    manager.forget(node_id)
                     db = database.SessionLocal()
                     try:
                         n = db.query(models.Node).filter(models.Node.id == node_id).first()
@@ -1136,11 +1180,7 @@ def get_monitoring_state(token: str):
         # Fetch the latest state of all these nodes from Prometheus
         prom_state = crud.get_prometheus_latest_state(authorized_node_ids)
         now = time.time()
-        for node_id in authorized_node_ids:
-            last_seen = manager.node_last_seen.get(node_id, 0)
-            if last_seen > 0 and (now - last_seen) <= 120:
-                st = manager.latest_realtime_state.get(node_id, {})
-                prom_state.setdefault(node_id, {}).update(st)
+        manager.apply_live_state(prom_state, authorized_node_ids, now)
         
         results = []
         db_gw_ids = set([gw.id for gw in gateways])
