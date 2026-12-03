@@ -56,12 +56,15 @@ def _flatten(sensor: dict) -> dict:
 def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     """Map any ChirpStack or raw hardware MQTT envelope to the dashboard shape."""
     if isinstance(data.get("data"), dict):
-        sensor = data.get("data")
+        inner = data.get("data")
     elif isinstance(data.get("val"), dict):
-        sensor = data.get("val")
+        inner = data.get("val")
     else:
-        sensor = data
-    sensor = _flatten(sensor)
+        inner = {}
+    # Firmware sends the sensor reading in "val" and the INA226 reading in a sibling
+    # "power" group ({"val": {"co_ppm": 1.6}, "power": {"voltage_v": 3.84, "current_ma": 47.8}}),
+    # so read the whole envelope, not only "val". Keys inside "val"/"data" win on conflicts.
+    sensor = _flatten({**data, **inner})
     raw_dev_eui = data.get("dev_eui") or data.get("node_id") or data.get("device_name") or topic_dev_eui or HARDWARE_NODE_ID
     
     node_id = canonical_node_id(raw_dev_eui)
