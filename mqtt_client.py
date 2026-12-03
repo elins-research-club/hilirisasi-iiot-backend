@@ -20,23 +20,44 @@ HARDWARE_NODE_ID = os.getenv("HARDWARE_NODE_ID", "e02d6ee6c5f39cfd")
 
 
 _NODE_NAME = re.compile(r"node[\s_-]*(\d+)")
+_NODE_ID = re.compile(r"node\d+")
+
+# ChirpStack DevEUI -> node name. Same mapping as NODE_TOPIC_MAP in the hardware team's
+# chirpstack_forwarder.py (each device is forwarded to /iiot/<node>).
+DEV_EUI_NODE = {
+    "737fa3925c5c2bba": "node1",
+    "e02d6ee6c5f39cfd": "node2",
+    "b5770a367b5cba7d": "node3",
+}
 
 
 def canonical_node_id(raw) -> str:
-    """One ID per device, whatever spelling the firmware uses in the topic or payload.
+    """One ID per device, named like ChirpStack and the MQTT topics: node1, node2, node3, node4.
 
-    node1 / node-1 / node_1 / "NODE 1" -> "node-1" (the format already stored in the database).
-    Node 2 keeps its historical device ID (HARDWARE_NODE_ID) so its history is not split.
-    Anything else (e.g. a real dev_eui) is returned unchanged.
+    node1 / node-1 / node_1 / "NODE 1" -> "node1"; a known DevEUI -> its node name.
+    Anything else is returned unchanged.
     """
     text = str(raw).strip()
-    if text.lower() == HARDWARE_NODE_ID.lower():
-        return HARDWARE_NODE_ID
+    if text.lower() in DEV_EUI_NODE:
+        return DEV_EUI_NODE[text.lower()]
     match = _NODE_NAME.fullmatch(text.lower())
     if match:
-        number = int(match.group(1))
-        return HARDWARE_NODE_ID if number == 2 else f"node-{number}"
+        return f"node{int(match.group(1))}"
     return text
+
+
+def resolve_node_id(data: dict, topic_dev_eui: str) -> str:
+    """Pick the node from the topic first (/iiot/node1), then the payload.
+
+    The forwarder routes by DevEUI to a fixed topic, while device_name is whatever the device
+    is called in ChirpStack ("node-1" on 27 Nov, "node1" on 1 Dec), so the topic is the stable one.
+    """
+    candidates = [topic_dev_eui, data.get("dev_eui"), data.get("node_id"), data.get("device_name")]
+    for candidate in candidates:
+        if candidate and _NODE_ID.fullmatch(canonical_node_id(candidate)):
+            return canonical_node_id(candidate)
+    first = next((c for c in candidates if c), HARDWARE_NODE_ID)
+    return canonical_node_id(first)
 
 
 def _flatten(sensor: dict) -> dict:
@@ -66,8 +87,8 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     # so read the whole envelope, not only "val". Keys inside "val"/"data" win on conflicts.
     sensor = _flatten({**data, **inner})
     raw_dev_eui = data.get("dev_eui") or data.get("node_id") or data.get("device_name") or topic_dev_eui or HARDWARE_NODE_ID
-    
-    node_id = canonical_node_id(raw_dev_eui)
+
+    node_id = resolve_node_id(data, topic_dev_eui)
 
     # Helper function for safe float parsing
     def get_num(*keys):
@@ -90,22 +111,36 @@ def normalize_hardware_payload(data: dict, topic_dev_eui: str = "") -> dict:
     h2s = get_num("h2s", "h2s_ppm", "hydrogen_sulfide")
     ch4 = get_num("ch4", "metana", "gas_metana", "methane", "ch4_ppm", "methane_ppm")
     lpg = get_num("lpg", "gas_lpg", "lpg_ppm")
+    # The INA226 reading in the firmware's "power" group comes first: the H2S sensor also sends
+    # a "voltage" (its analog output) inside "val", which must not be read as the battery voltage.
+    power = data.get("power") if isinstance(data.get("power"), dict) else {}
+
+    def power_num(key):
+        try:
+            return float(power[key]) if power.get(key) is not None else None
+        except (ValueError, TypeError):
+            return None
+
     # INA226 battery current (mA). Values sent in amperes are converted to mA.
-    current = get_num(
-        "current_ma", "current_mA", "current", "arus", "arus_ma", "arus_baterai",
-        "battery_current", "battery_current_ma", "bat_current", "bus_current",
-        "ina226_current", "ina226_current_ma", "i_ma", "ima",
-    )
+    current = power_num("current_ma")
+    if current is None:
+        current = get_num(
+            "current_ma", "current_mA", "current", "arus", "arus_ma", "arus_baterai",
+            "battery_current", "battery_current_ma", "bat_current", "bus_current",
+            "ina226_current", "ina226_current_ma", "i_ma", "ima",
+        )
     if current is None:
         current_a = get_num("current_a", "current_A", "battery_current_a", "ina226_current_a", "arus_a")
         if current_a is not None:
             current = round(current_a * 1000, 3)
     # INA226 battery / bus voltage (V). Values sent in millivolts are converted to V.
-    voltage = get_num(
-        "battery_voltage", "voltage", "tegangan", "tegangan_baterai", "bus_voltage",
-        "battery_v", "bat_voltage", "vbat", "v_bat", "vbus", "bus_v", "load_voltage",
-        "ina226_voltage", "ina226_bus_voltage", "voltage_v",
-    )
+    voltage = power_num("voltage_v")
+    if voltage is None:
+        voltage = get_num(
+            "battery_voltage", "voltage", "tegangan", "tegangan_baterai", "bus_voltage",
+            "battery_v", "bat_voltage", "vbat", "v_bat", "vbus", "bus_v", "load_voltage",
+            "ina226_voltage", "ina226_bus_voltage", "voltage_v",
+        )
     if voltage is None:
         voltage_mv = get_num("voltage_mv", "voltage_mV", "battery_voltage_mv", "bus_voltage_mv", "vbat_mv", "ina226_voltage_mv")
         if voltage_mv is not None:

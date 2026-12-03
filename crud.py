@@ -106,7 +106,8 @@ def get_gateways(db: Session):
 
 
 def get_nodes_by_gateway(db: Session, gateway_id: str):
-    return db.query(models.Node).filter(models.Node.gateway_id == gateway_id).all()
+    # Ordered by ID so the dashboard tabs read node1, node2, node3, node4.
+    return db.query(models.Node).filter(models.Node.gateway_id == gateway_id).order_by(models.Node.id).all()
 
 
 def get_node_sensor_trend(db: Session, node_id: str, limit: int = 24):
@@ -410,7 +411,7 @@ def seed_warehouse_data(db: Session):
     ]
 
     nodes = [
-        {"id": "e02d6ee6c5f39cfd", "gateway_id": "IIOT-GATEWAY", "name": "node-2", "type": "environmental", "zone": "Area Monitoring"},
+        {"id": "node2", "gateway_id": "IIOT-GATEWAY", "name": "node2", "type": "environmental", "zone": "Area Monitoring"},
         # IKEA Jakarta nodes
         {"id": "ENV-IKEA-JKT-001", "gateway_id": "GW-IKEA-JKT-01", "name": "Zone A - Rack Storage", "type": "environmental", "zone": "Zone A"},
         {"id": "ENV-IKEA-JKT-002", "gateway_id": "GW-IKEA-JKT-01", "name": "Zone B - Cold Storage", "type": "environmental", "zone": "Zone B"},
@@ -597,7 +598,19 @@ def get_prometheus_latest_state(node_ids: list[str]):
                     
                 # hapus prefix 'iiot_'
                 key = metric_name.replace('iiot_', '')
+                # Telegraf flattens the firmware JSON: {"power": {"voltage_v"}} -> power_voltage_v,
+                # {"val": {"pm2_5"}} -> val_pm2_5. Drop the group prefix. "val_voltage" is the H2S
+                # sensor's analog output, not the battery, so it is skipped.
+                if key.startswith('power_'):
+                    key = key[len('power_'):]
+                elif key.startswith('val_'):
+                    key = key[len('val_'):]
+                    if key == 'voltage':
+                        continue
                 alias_map = {
+                    'voltage_v': 'battery_voltage',
+                    'pm2_5': 'pm25',
+                    'co_ppm': 'co',
                     'metana': 'ch4',
                     'gas_metana': 'ch4',
                     'methane': 'ch4',

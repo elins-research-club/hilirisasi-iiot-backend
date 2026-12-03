@@ -12,6 +12,7 @@ import base64
 import json
 import asyncio
 import datetime
+import os
 import time
 from typing import Optional
 from sqlalchemy import text
@@ -368,9 +369,11 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
 
 # A parameter not received for this long is treated as "no data" (must be longer than the
 # hardware's send interval, otherwise cards flicker between a value and "Belum terbaca").
-FIELD_TTL_SECONDS = 15
-# The node itself counts as offline after this long without any message.
-NODE_TTL_SECONDS = 60
+# The hardware team confirmed one uplink every 15 s, so a sensor that is unplugged disappears
+# once one uplink goes by without it. Raise it (env FIELD_TTL_SECONDS) if cards flicker.
+FIELD_TTL_SECONDS = int(os.getenv("FIELD_TTL_SECONDS", "15"))
+# The node itself counts as offline after this long without any message (4 missed uplinks).
+NODE_TTL_SECONDS = int(os.getenv("NODE_TTL_SECONDS", "60"))
 
 
 class ConnectionManager:
@@ -628,6 +631,37 @@ try:
 except Exception as e:
     print(f"Warning: Failed to ensure schema columns: {e}")
 
+# Node IDs follow ChirpStack and the MQTT topics: node1, node2, node3, node4.
+# Older versions stored "node-1", "node-3" and node 2 under its DevEUI, so the same device
+# showed up twice (node1 + node-1). Merge those rows into the new IDs. Safe to run every start.
+LEGACY_NODE_IDS = [
+    ("node-1", "node1"),
+    ("node-2", "node2"),
+    ("e02d6ee6c5f39cfd", "node2"),
+    ("node-3", "node3"),
+    ("node-4", "node4"),
+]
+try:
+    with database.engine.begin() as conn:
+        for old, new in LEGACY_NODE_IDS:
+            ids = {"old": old, "new": new}
+            # Rename when the new ID is still free, otherwise drop the duplicate old row.
+            conn.execute(text(
+                "UPDATE nodes SET id = :new WHERE id = :old "
+                "AND NOT EXISTS (SELECT 1 FROM nodes WHERE id = :new)"
+            ), ids)
+            conn.execute(text("DELETE FROM nodes WHERE id = :old"), ids)
+            conn.execute(text(
+                "UPDATE env_node_config SET node_id = :new WHERE node_id = :old "
+                "AND NOT EXISTS (SELECT 1 FROM env_node_config WHERE node_id = :new)"
+            ), ids)
+            conn.execute(text("DELETE FROM env_node_config WHERE node_id = :old"), ids)
+            conn.execute(text("UPDATE sensor_data SET node_id = :new WHERE node_id = :old"), ids)
+        # Display name = node ID for the hardware nodes (was "node-2", "Node node1", ...).
+        conn.execute(text("UPDATE nodes SET name = id WHERE id ~ '^node[0-9]+$' AND name <> id"))
+except Exception as e:
+    print(f"Warning: Failed to migrate node IDs: {e}")
+
 # Seed warehouse data
 db = database.SessionLocal()
 try:
@@ -693,9 +727,9 @@ async def liveness_watchdog():
             now = time.time()
             changed_gateways = set()
             for node_id, last_seen in list(manager.node_last_seen.items()):
-                if last_seen > 0 and (now - last_seen) > 60:
+                if last_seen > 0 and (now - last_seen) > NODE_TTL_SECONDS:
                     # Transition node to offline
-                    print(f"[WATCHDOG] Node {node_id} offline (>60s without MQTT message). Updating clients...")
+                    print(f"[WATCHDOG] Node {node_id} offline (>{NODE_TTL_SECONDS}s without MQTT message). Updating clients...")
                     manager.node_last_seen[node_id] = 0
                     manager.forget(node_id)
                     db = database.SessionLocal()
