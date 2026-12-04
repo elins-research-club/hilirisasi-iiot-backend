@@ -91,8 +91,15 @@ def get_accessible_gateways(company_id: str, features: list):
 
 # ── Data Formatting ──────────────────────────────────────────────
 
-def format_env_node(node, env_config, latest_data, hourly_data, online_override=None, last_update_override=None):
-    """Format an environmental node with its sensor data."""
+def format_env_node(node, env_config, latest_data, hourly_data, online_override=None, last_update_override=None,
+                    field_seen=None, now=None):
+    """Format an environmental node with its sensor data.
+
+    field_seen: {sensor id: epoch seconds it last arrived} from the live MQTT state. Each sensor then
+    gets "updatedAt" (one per packet, for the card history) and "stale" (late, "tertunda").
+    """
+    field_seen = field_seen or {}
+    now = now or time.time()
     threshold_config = get_thresholds()
     hourly_trend = []
     sensors = []
@@ -131,6 +138,7 @@ def format_env_node(node, env_config, latest_data, hourly_data, online_override=
             thresh = cfg.get("threshold", 100)
             unit = cfg.get("unit", "")
             direction = cfg.get("direction", "high")
+            seen_at = field_seen.get(sid)
             sensors.append({
                 "id": sid,
                 "label": label,
@@ -141,6 +149,11 @@ def format_env_node(node, env_config, latest_data, hourly_data, online_override=
                 "min": cfg.get("min", 0),
                 "max": cfg.get("max", thresh * 1.5 if thresh else 100),
                 "status": sensor_status(val, thresh, direction),
+                "updatedAt": (
+                    datetime.datetime.fromtimestamp(seen_at, tz=datetime.timezone.utc).isoformat()
+                    if seen_at and val is not None else None
+                ),
+                "stale": bool(seen_at and val is not None and now - seen_at > STALE_AFTER_SECONDS),
             })
     else:
         ispu_info = {"value": 0, "label": "Offline", "color": "#6b7280", "status": "offline"}
@@ -290,10 +303,12 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
     for node in nodes:
         node_prom_data = prom_state.get(node.id, {})
         
-        # Calculate dynamic online status (60 seconds timeout for realtime hardware)
+        # online / tertunda / offline from the time of the node's last data (see freshness()).
+        # "tertunda" still counts as online: the last values stay on the dashboard, marked late.
         ts = node_prom_data.get('timestamp', 0)
-        import time
-        is_online = (time.time() - ts) <= 60 if ts else False
+        now = time.time()
+        node_status = freshness(now - ts, NODE_TTL_SECONDS) if ts else "offline"
+        is_online = node_status != "offline"
         last_update_str = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).isoformat() if ts else (node.last_update.isoformat() if node.last_update else "")
         
         if is_online:
@@ -326,7 +341,12 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
             
             latest = MockLatestData(node_prom_data) if (node_prom_data and is_online) else None
             
-            formatted_nodes.append(format_env_node(node, env_config, latest, [], online_override=is_online, last_update_override=last_update_str))
+            formatted = format_env_node(
+                node, env_config, latest, [], online_override=is_online, last_update_override=last_update_str,
+                field_seen=node_prom_data.get('field_seen') if is_online else None, now=now,
+            )
+            formatted["status"] = node_status
+            formatted_nodes.append(formatted)
             
         elif node.type == "ai_vision":
             config = crud.get_vision_config(db, node.id)
@@ -367,13 +387,27 @@ def format_gateway_data_prometheus(db, gateway, prom_state, accessible_gateways=
 
 # ── WebSocket Manager ────────────────────────────────────────────
 
-# A parameter not received for this long is treated as "no data" (must be longer than the
-# hardware's send interval, otherwise cards flicker between a value and "Belum terbaca").
-# The hardware team confirmed one uplink every 15 s, so a sensor that is unplugged disappears
-# once one uplink goes by without it. Raise it (env FIELD_TTL_SECONDS) if cards flicker.
-FIELD_TTL_SECONDS = int(os.getenv("FIELD_TTL_SECONDS", "15"))
-# The node itself counts as offline after this long without any message (4 missed uplinks).
-NODE_TTL_SECONDS = int(os.getenv("NODE_TTL_SECONDS", "60"))
+# Timing of the LoRaWAN nodes (firmware APP_TX_DUTYCYCLE = 60 s, one uplink per minute).
+# A node or parameter goes through three states as time passes since its last data:
+#   0 .. SEND_INTERVAL + DELAY_GRACE   -> "online"   (data on schedule)
+#   .. FIELD_TTL / NODE_TTL            -> "tertunda" (late: last value still shown, marked late)
+#   after that                         -> parameter hidden / node "offline", until data arrives again
+SEND_INTERVAL_SECONDS = int(os.getenv("SEND_INTERVAL_SECONDS", "60"))
+DELAY_GRACE_SECONDS = int(os.getenv("DELAY_GRACE_SECONDS", "15"))
+STALE_AFTER_SECONDS = SEND_INTERVAL_SECONDS + DELAY_GRACE_SECONDS
+# A parameter not received for this long is hidden ("no data").
+FIELD_TTL_SECONDS = int(os.getenv("FIELD_TTL_SECONDS", "90"))
+# The node counts as offline after this long without any message.
+NODE_TTL_SECONDS = int(os.getenv("NODE_TTL_SECONDS", "90"))
+
+
+def freshness(age: float, ttl: float) -> str:
+    """online / tertunda / offline for something last seen `age` seconds ago."""
+    if age <= STALE_AFTER_SECONDS:
+        return "online"
+    if age <= ttl:
+        return "tertunda"
+    return "offline"
 
 
 class ConnectionManager:
@@ -384,6 +418,8 @@ class ConnectionManager:
         # When each parameter of each node was last received, so a sensor that was
         # unplugged (or left out of the payload) disappears instead of showing its old value.
         self.field_last_seen: dict[str, dict[str, float]] = {}
+        # Last state pushed per node (see signature()), so the watchdog only pushes changes.
+        self.last_signature: dict[str, tuple] = {}
 
     def remember(self, node_id: str, data: dict, now: float) -> None:
         """Store the fields of one MQTT message and stamp each with the arrival time."""
@@ -409,11 +445,28 @@ class ConnectionManager:
         for key in [k for k in state if k != "timestamp" and now - seen.get(k, 0) > FIELD_TTL_SECONDS]:
             state.pop(key, None)
             seen.pop(key, None)
-        return dict(state)
+        fresh = dict(state)
+        # When each remaining parameter last arrived (epoch seconds), for "tertunda" and per-packet history.
+        fresh["field_seen"] = dict(seen)
+        return fresh
+
+    def signature(self, node_id: str, now: float) -> tuple:
+        """What the dashboard shows for a node: its state and which parameters are present/late.
+        The watchdog pushes an update whenever this changes, even when no new message arrives."""
+        last = self.node_last_seen.get(node_id, 0)
+        if not last:
+            return ("offline",)
+        seen = self.field_last_seen.get(node_id, {})
+        fields = tuple(sorted(
+            (key, freshness(now - ts, FIELD_TTL_SECONDS)) for key, ts in seen.items()
+            if now - ts <= FIELD_TTL_SECONDS
+        ))
+        return (freshness(now - last, NODE_TTL_SECONDS), fields)
 
     def forget(self, node_id: str) -> None:
         self.latest_realtime_state.pop(node_id, None)
         self.field_last_seen.pop(node_id, None)
+        self.last_signature.pop(node_id, None)
 
     def apply_live_state(self, prom_state: dict, node_ids: list[str], now: float) -> None:
         """For nodes that are live over MQTT, the fresh MQTT state replaces the Prometheus values.
@@ -475,7 +528,7 @@ class ConnectionManager:
                     if not self.fresh_state(node_id, now):
                         if node_id in prom_state:
                             prom_ts = prom_state[node_id].get("timestamp", 0)
-                            if (now - prom_ts) > 60:
+                            if (now - prom_ts) > NODE_TTL_SECONDS:
                                 prom_state[node_id]["timestamp"] = 0
                 
                 for gw in gateways:
@@ -557,6 +610,7 @@ class ConnectionManager:
             now = time.time()
             if realtime_node_id and realtime_data:
                 self.remember(realtime_node_id, realtime_data, now)
+                self.last_signature[realtime_node_id] = self.signature(realtime_node_id, now)
             self.apply_live_state(prom_state, node_ids, now)
 
             formatted = format_gateway_data_prometheus(db, gw, prom_state)
@@ -725,20 +779,31 @@ async def liveness_watchdog():
         try:
             await asyncio.sleep(5)
             now = time.time()
-            changed_gateways = set()
+            changed_nodes = []
             for node_id, last_seen in list(manager.node_last_seen.items()):
                 if last_seen > 0 and (now - last_seen) > NODE_TTL_SECONDS:
                     # Transition node to offline
                     print(f"[WATCHDOG] Node {node_id} offline (>{NODE_TTL_SECONDS}s without MQTT message). Updating clients...")
                     manager.node_last_seen[node_id] = 0
                     manager.forget(node_id)
-                    db = database.SessionLocal()
-                    try:
-                        n = db.query(models.Node).filter(models.Node.id == node_id).first()
-                        if n:
-                            changed_gateways.add(n.gateway_id)
-                    finally:
-                        db.close()
+                    manager.last_signature.pop(node_id, None)
+                    changed_nodes.append(node_id)
+                    continue
+                # Node or one of its parameters became "tertunda" or expired with no new message:
+                # push it so the dashboard does not wait for the next packet to show it.
+                sig = manager.signature(node_id, now)
+                if last_seen > 0 and sig != manager.last_signature.get(node_id):
+                    manager.last_signature[node_id] = sig
+                    changed_nodes.append(node_id)
+
+            changed_gateways = set()
+            if changed_nodes:
+                db = database.SessionLocal()
+                try:
+                    for n in db.query(models.Node).filter(models.Node.id.in_(changed_nodes)).all():
+                        changed_gateways.add(n.gateway_id)
+                finally:
+                    db.close()
             
             for gw_id in changed_gateways:
                 await manager.broadcast_gateway_update(gw_id)
