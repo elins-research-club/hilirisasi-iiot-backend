@@ -466,41 +466,42 @@ def get_historical_telemetry(db: Session, node_ids: list[str], metric: str, time
     if not node_ids:
         return {"chartData": [], "kpiData": {}}
         
+    import math
+    import os
+
+    # Range -> (span in seconds, bucket size). Each chart point is the average of every
+    # packet inside its bucket. Taking one instant sample per step (as before) missed
+    # almost all data: the nodes send once a minute, one sensor per packet, so on
+    # 24h / 7d / 30d the sample instant rarely landed on a packet and the chart was empty.
+    ranges = {
+        '1h': (3600, '1m', 60),
+        '6h': (6 * 3600, '5m', 300),
+        '24h': (86400, '1h', 3600),
+        '7d': (7 * 86400, '1d', 86400),
+        '30d': (30 * 86400, '1d', 86400),
+    }
+    span, step, step_seconds = ranges.get(time_range, ranges['24h'])
+
+    # Buckets follow local time (WIB by default), so a day bucket runs midnight to midnight.
+    tz_offset = int(float(os.getenv("ANALYTICS_TZ_OFFSET_HOURS", "7")) * 3600)
     now = time.time()
-    
-    if time_range == '1h':
-        start_time = now - 3600
-        step = '1m'
-    elif time_range == '6h':
-        start_time = now - (6 * 3600)
-        step = '5m'
-    elif time_range == '24h':
-        start_time = now - 86400
-        step = '1h'
-    elif time_range == '7d':
-        start_time = now - (7 * 86400)
-        step = '1d'
-    elif time_range == '30d':
-        start_time = now - (30 * 86400)
-        step = '1d'
-    else:
-        start_time = now - 86400
-        step = '1h'
-        
+    end_time = math.ceil((now + tz_offset) / step_seconds) * step_seconds - tz_offset
+    # Prometheus evaluates at start, start+step, ..., end; each evaluation at t covers (t - step, t].
+    start_time = end_time - span + step_seconds
+
     # Mapping nama metrik (misal: temperature -> iiot_temperature)
     prom_metric = f"iiot_{metric}"
     node_regex = "|".join(node_ids)
-    base_query = f'{prom_metric}{{node_id=~"{node_regex}"}}'
-    
-    import os
+    base_query = f'avg_over_time({prom_metric}{{node_id=~"{node_regex}"}}[{step}])'
+
     prom_url = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
-    
+
     # 1. Chart Data Query (menggunakan query_range)
     chart_url = f"{prom_url}/api/v1/query_range"
     chart_data_payload = urllib.parse.urlencode({
         'query': base_query,
         'start': start_time,
-        'end': now,
+        'end': end_time,
         'step': step
     }).encode('utf-8')
     
@@ -521,9 +522,11 @@ def get_historical_telemetry(db: Session, node_ids: list[str], metric: str, time
             if not nid: continue
             
             for val in series['values']:
-                t_sec = val[0]
+                # Label each point with the start of its bucket, in UTC with an explicit
+                # offset (a bare ISO string is read as local time by the browser: 7 h off).
+                t_sec = float(val[0]) - step_seconds
                 v = float(val[1])
-                t_iso = datetime.datetime.utcfromtimestamp(t_sec).isoformat()
+                t_iso = datetime.datetime.fromtimestamp(t_sec, tz=datetime.timezone.utc).isoformat()
                 
                 if t_iso not in time_series_map:
                     time_series_map[t_iso] = {"timestamp": t_iso}
